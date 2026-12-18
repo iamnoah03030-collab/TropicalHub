@@ -1,0 +1,224 @@
+--!nonstrict
+-- PacketHolder — holds local outbound RemoteEvent/RemoteFunction traffic.
+-- loadstring-safe: re-running rebuilds the GUI and reuses a single persistent hook.
+
+------------------------------------------------------------------- CONFIG
+local CONFIG = {
+    HOLD_FIRE     = true,
+    HOLD_INVOKE   = true,
+    RAINBOW_SPEED = 0.35,
+    START_TEXT    = "START",
+    STOP_TEXT     = "STOP",
+}
+
+------------------------------------------------------------------- SERVICES
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS        = game:GetService("UserInputService")
+local CoreGui    = game:GetService("CoreGui")
+
+------------------------------------------------------------------- CAPABILITY GATE
+local env     = getfenv()
+local hookmm  = rawget(env, "hookmetamethod")   or hookmetamethod
+local getncm  = rawget(env, "getnamecallmethod") or getnamecallmethod
+local chkcall = rawget(env, "checkcaller")       or checkcaller
+local HOOK_OK = (type(hookmm) == "function" and type(getncm) == "function" and type(chkcall) == "function")
+if not HOOK_OK then
+    warn("[PacketHolder] missing hookmetamethod/getnamecallmethod/checkcaller — hold disabled, GUI only")
+end
+
+------------------------------------------------------------------- SHARED STATE (survives re-run)
+local SHARED = _G.__PacketHolder
+if not SHARED then
+    SHARED = { holding = false, queue = {}, hookInstalled = false, oldNamecall = nil, conns = {} }
+    _G.__PacketHolder = SHARED
+end
+
+------------------------------------------------------------------- PACKET HOLD (persistent hook)
+local function flush()
+    local pending = SHARED.queue
+    SHARED.queue = {}
+    for i = 1, #pending do
+        local p = pending[i]
+        pcall(function()
+            if p.method == "FireServer" then
+                p.remote:FireServer(table.unpack(p.args, 1, p.argc))
+            else
+                p.remote:InvokeServer(table.unpack(p.args, 1, p.argc))
+            end
+        end)
+    end
+end
+
+if HOOK_OK and not SHARED.hookInstalled then
+    SHARED.oldNamecall = hookmm(game, "__namecall", function(self, ...)
+        if SHARED.holding and not chkcall() then
+            local method = getncm()
+            if (CONFIG.HOLD_FIRE and method == "FireServer")
+            or (CONFIG.HOLD_INVOKE and method == "InvokeServer") then
+                if typeof(self) == "Instance" then
+                    local packed = table.pack(...)
+                    SHARED.queue[#SHARED.queue + 1] = {
+                        remote = self, method = method, args = packed, argc = packed.n,
+                    }
+                    return nil -- blocked; InvokeServer caller receives nil while held
+                end
+            end
+        end
+        return SHARED.oldNamecall(self, ...)
+    end)
+    SHARED.hookInstalled = true
+end
+
+------------------------------------------------------------------- GUI (rebuilt each run)
+local function guiParent()
+    local ok, hui = pcall(function() return gethui() end)
+    if ok and hui then return hui end
+    return CoreGui
+end
+
+-- tear down a prior run's GUI + connections
+if SHARED.gui then pcall(function() SHARED.gui:Destroy() end) end
+for _, c in ipairs(SHARED.conns) do pcall(function() c:Disconnect() end) end
+SHARED.conns = {}
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "PacketHolder"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.IgnoreGuiInset = true
+pcall(function()
+    if syn and syn.protect_gui then syn.protect_gui(screenGui) end
+end)
+screenGui.Parent = guiParent()
+SHARED.gui = screenGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(240, 150)
+frame.Position = UDim2.new(0.5, -120, 0.4, -75)
+frame.BackgroundColor3 = Color3.fromRGB(20, 20, 24)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = screenGui
+
+local frameCorner = Instance.new("UICorner")
+frameCorner.CornerRadius = UDim.new(0, 10)
+frameCorner.Parent = frame
+
+local frameStroke = Instance.new("UIStroke")
+frameStroke.Color = Color3.fromRGB(45, 45, 52)
+frameStroke.Thickness = 1
+frameStroke.Parent = frame
+
+local titleBar = Instance.new("TextLabel")
+titleBar.Size = UDim2.new(1, 0, 0, 34)
+titleBar.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+titleBar.BorderSizePixel = 0
+titleBar.Font = Enum.Font.GothamBold
+titleBar.Text = "PACKET HOLDER"
+titleBar.TextColor3 = Color3.fromRGB(235, 235, 240)
+titleBar.TextSize = 14
+titleBar.Parent = frame
+
+local titleCorner = Instance.new("UICorner")
+titleCorner.CornerRadius = UDim.new(0, 10)
+titleCorner.Parent = titleBar
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -20, 0, 20)
+status.Position = UDim2.fromOffset(10, 44)
+status.BackgroundTransparency = 1
+status.Font = Enum.Font.Gotham
+status.Text = HOOK_OK and (SHARED.holding and "HOLDING" or "idle — 0 held") or "hook unsupported on this executor"
+status.TextColor3 = Color3.fromRGB(160, 160, 170)
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = frame
+
+local button = Instance.new("TextButton")
+button.Size = UDim2.new(1, -40, 0, 50)
+button.Position = UDim2.new(0, 20, 1, -66)
+button.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+button.BorderSizePixel = 0
+button.AutoButtonColor = false
+button.Font = Enum.Font.GothamBlack
+button.Text = SHARED.holding and CONFIG.STOP_TEXT or CONFIG.START_TEXT
+button.TextColor3 = Color3.fromRGB(255, 255, 255)
+button.TextSize = 20
+button.Parent = frame
+
+local buttonCorner = Instance.new("UICorner")
+buttonCorner.CornerRadius = UDim.new(0, 8)
+buttonCorner.Parent = button
+
+local buttonStroke = Instance.new("UIStroke")
+buttonStroke.Thickness = 2
+buttonStroke.Parent = button
+
+------------------------------------------------------------------- RAINBOW ANIMATION
+local hue = 0
+SHARED.conns[#SHARED.conns + 1] = RunService.Heartbeat:Connect(function(dt)
+    hue = (hue + dt * CONFIG.RAINBOW_SPEED) % 1
+    button.BackgroundColor3 = Color3.fromHSV(hue, 0.85, 1)
+    buttonStroke.Color = Color3.fromHSV((hue + 0.5) % 1, 0.85, 1)
+end)
+
+------------------------------------------------------------------- DRAGGING
+do
+    local dragging, dragStart, startPos
+    SHARED.conns[#SHARED.conns + 1] = titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    SHARED.conns[#SHARED.conns + 1] = UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+------------------------------------------------------------------- BUTTON WIRING
+local function setHolding(on)
+    SHARED.holding = on
+    if on then
+        button.Text = CONFIG.STOP_TEXT
+        status.Text = "HOLDING — 0 held"
+    else
+        flush()
+        button.Text = CONFIG.START_TEXT
+        status.Text = "idle — released"
+    end
+end
+
+SHARED.conns[#SHARED.conns + 1] = button.MouseButton1Click:Connect(function()
+    if not HOOK_OK then
+        status.Text = "hook unsupported — cannot hold"
+        return
+    end
+    setHolding(not SHARED.holding)
+end)
+
+SHARED.conns[#SHARED.conns + 1] = RunService.Heartbeat:Connect(function()
+    if SHARED.holding then
+        status.Text = ("HOLDING — %d held"):format(#SHARED.queue)
+    end
+end)
+
+------------------------------------------------------------------- TEARDOWN ON LEAVE
+SHARED.conns[#SHARED.conns + 1] = Players.PlayerRemoving:Connect(function(plr)
+    if plr == Players.LocalPlayer then
+        SHARED.holding = false
+        pcall(flush) -- don't strand queued packets
+    end
+end)
